@@ -19,7 +19,11 @@ impl AgentLoop {
             self.check_cancel()?;
             // Codex-style auto compaction: when the estimated input tokens
             // exceed the threshold, summarize older history before the call.
-            self.maybe_auto_compact().await?;
+            // Small-context models (`<= 8192`) use pre-flight outgoing history
+            // budgeting instead so summarization itself cannot overflow.
+            if !self.is_compact_context() {
+                self.maybe_auto_compact().await?;
+            }
             if self.agent_role.is_none() {
                 self.handle.emit(json!({ "type": "round_started", "round": round }));
             }
@@ -68,6 +72,7 @@ impl AgentLoop {
         .map_err(AgentError::Failed)?;
         // Every request starts from a provider-valid history (FR-001..003).
         history::sanitize_in_place(&mut self.history);
+        let outgoing = self.outgoing_messages();
 
         // Assistant placeholder, streamed live.
         let mut message = self.new_message("assistant", "");
@@ -116,7 +121,7 @@ impl AgentLoop {
                 &http,
                 &endpoint,
                 &self.system,
-                &self.history,
+                &outgoing,
                 &self.tools,
                 &mut on_delta,
                 &mut on_tool_args,
@@ -276,9 +281,14 @@ impl AgentLoop {
         let mut tool_message = self.new_message("tool", stored.as_deref().unwrap_or(&content));
         tool_message.raw_response = Some(call_id.to_string());
         self.persist_and_emit(&tool_message);
+        let history_content = if stored.is_none() && self.is_compact_context() {
+            drive::truncate_for_compact_context(&content, drive::COMPACT_TOOL_RESULT_MAX_CHARS)
+        } else {
+            content
+        };
         self.history.push(llm::LlmMessage {
             role: "tool".into(),
-            content,
+            content: history_content,
             tool_call_id: Some(call_id.to_string()),
             source_id: Some(tool_message.id.clone()),
             ..Default::default()
@@ -313,9 +323,29 @@ impl AgentLoop {
     // Compaction
     // ------------------------------------------------------------------
 
-    /// The model's context window from the provider catalog.
+    /// The model's context window from the provider catalog (falling back to
+    /// built-in small-context defaults such as `apple-fm/system`).
     pub(super) fn context_window(&self) -> Option<i64> {
-        self.state.pi.model_info(&self.provider_id, &self.model).and_then(|info| info.context_window)
+        let info = self.state.pi.model_info(&self.provider_id, &self.model);
+        drive::effective_context_window(info.as_ref(), &self.provider_id, &self.model)
+    }
+
+    pub(super) fn is_compact_context(&self) -> bool {
+        drive::is_compact_context(self.context_window())
+    }
+
+    fn outgoing_messages(&self) -> std::borrow::Cow<'_, [llm::LlmMessage]> {
+        let window = self.context_window();
+        if drive::is_compact_context(window) {
+            std::borrow::Cow::Owned(compact::prepare_compact_outgoing_history(
+                &self.system,
+                &self.tools,
+                &self.history,
+                window,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(&self.history)
+        }
     }
 
     /// Auto-compaction threshold for this agent's model and request overhead.

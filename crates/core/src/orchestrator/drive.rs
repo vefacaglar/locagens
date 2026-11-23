@@ -253,6 +253,17 @@ pub(super) fn is_local_base_url(base_url: &str) -> bool {
 /// system prompt and minimal core toolset so models like `apple-fm/system`
 /// (4,096 tokens) do not overflow on the first turn.
 pub(super) const COMPACT_CONTEXT_WINDOW_THRESHOLD: i64 = 8_192;
+pub(super) const COMPACT_TOOL_RESULT_MAX_CHARS: usize = 2_000;
+const COMPACT_TRUNCATE_SUFFIX: &str = "\n... [truncated to fit context window]";
+
+pub(super) fn truncate_for_compact_context(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
+    let body_budget = max_chars.saturating_sub(COMPACT_TRUNCATE_SUFFIX.len());
+    let prefix = locagens_protocol::text::prefix_at_char_boundary(text, body_budget);
+    format!("{prefix}{COMPACT_TRUNCATE_SUFFIX}")
+}
 
 pub(super) fn effective_context_window(
     info: Option<&crate::pi_providers::ModelInfo>,

@@ -93,6 +93,128 @@ pub fn estimate_history_tokens(history: &[LlmMessage]) -> usize {
         .sum()
 }
 
+/// Headroom reserved inside compact context windows (`<= 8192` tokens) for
+/// the model's reply and protocol framing.
+pub const COMPACT_RESPONSE_HEADROOM_TOKENS: usize = 768;
+
+/// Conservative request token estimate (`bytes / 3 + 32`) used when budgeting
+/// outgoing requests for small-context models (`<= 8192` tokens).
+pub fn estimate_compact_request_tokens(
+    system: &str,
+    messages: &[LlmMessage],
+    tools: &[Value],
+) -> usize {
+    let mut bytes = system.len();
+    if !tools.is_empty() {
+        bytes += serde_json::to_string(tools).map(|s| s.len()).unwrap_or(0);
+    }
+    let mut image_tokens = 0;
+    for message in messages {
+        bytes += message.content.len() + 16;
+        if let Some(id) = &message.tool_call_id {
+            bytes += id.len() + 12;
+        }
+        if let Some(calls) = &message.tool_calls {
+            bytes += calls.iter().map(|c| c.to_string().len()).sum::<usize>();
+        }
+        image_tokens += message.images.len() * IMAGE_TOKEN_ESTIMATE;
+    }
+    bytes.div_ceil(3) + 32 + image_tokens
+}
+
+fn next_atomic_group_end(messages: &[LlmMessage], start: usize) -> usize {
+    let mut end = start + 1;
+    if messages[start].role == "assistant" {
+        while end < messages.len() && messages[end].role == "tool" {
+            end += 1;
+        }
+    }
+    end
+}
+
+/// Prepares a bounded outgoing message slice for small-context models
+/// (`context_window <= 8192`) without mutating persisted rollout history:
+/// 1. Truncates individual `tool` results exceeding 2,000 chars.
+/// 2. Drops oldest atomic message groups from the front while keeping
+///    `assistant(tool_calls)` + `tool` paired and preserving the final `user`
+///    message (truncating it only as a last resort).
+/// Models with `context_window > 8192` or `None` are returned untouched.
+pub fn prepare_compact_outgoing_history(
+    system: &str,
+    tools: &[Value],
+    history: &[LlmMessage],
+    context_window: Option<i64>,
+) -> Vec<LlmMessage> {
+    if !super::drive::is_compact_context(context_window) {
+        return history.to_vec();
+    }
+    let budget_tokens = context_window
+        .unwrap_or(0)
+        .max(0) as usize;
+    let budget_tokens = budget_tokens.saturating_sub(COMPACT_RESPONSE_HEADROOM_TOKENS);
+    let mut out = history.to_vec();
+
+    for msg in &mut out {
+        if msg.role == "tool" {
+            msg.content = super::drive::truncate_for_compact_context(
+                &msg.content,
+                super::drive::COMPACT_TOOL_RESULT_MAX_CHARS,
+            );
+        }
+    }
+
+    if estimate_compact_request_tokens(system, &out, tools) <= budget_tokens {
+        return out;
+    }
+
+    while estimate_compact_request_tokens(system, &out, tools) > budget_tokens {
+        let final_user_idx = out.iter().rposition(|m| m.role == "user");
+        match final_user_idx {
+            Some(0) => {
+                if out.len() > 1 {
+                    let group_end = next_atomic_group_end(&out, 1);
+                    if group_end < out.len() {
+                        out.drain(1..group_end);
+                        continue;
+                    }
+                }
+                break;
+            }
+            Some(idx) => {
+                let group_end = next_atomic_group_end(&out, 0).min(idx);
+                if group_end == 0 {
+                    break;
+                }
+                out.drain(0..group_end);
+            }
+            None => {
+                if out.len() <= 1 {
+                    break;
+                }
+                let group_end = next_atomic_group_end(&out, 0);
+                if group_end >= out.len() {
+                    break;
+                }
+                out.drain(0..group_end);
+            }
+        }
+    }
+
+    if estimate_compact_request_tokens(system, &out, tools) > budget_tokens {
+        if let Some(last_user_idx) = out.iter().rposition(|m| m.role == "user") {
+            let current_est = estimate_compact_request_tokens(system, &out, tools);
+            let excess_bytes = current_est.saturating_sub(budget_tokens).saturating_mul(3);
+            let allowed_bytes = out[last_user_idx].content.len().saturating_sub(excess_bytes);
+            out[last_user_idx].content = super::drive::truncate_for_compact_context(
+                &out[last_user_idx].content,
+                allowed_bytes,
+            );
+        }
+    }
+
+    out
+}
+
 /// The history-token threshold for auto-compaction: `config.toml`
 /// (`model_auto_compact_token_limit` / `model_context_window`) wins, then 90 %
 /// of the provider catalog's context window, then

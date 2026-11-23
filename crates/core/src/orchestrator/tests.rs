@@ -395,4 +395,131 @@ fn compact_prompt_and_tools_fit_small_context_models_and_leave_large_unchanged()
 
     // Full toolset for large models remains intact.
     assert!(filter_tool_defs(&tool_names_for_mode("accept_edits")).len() > 20);
+    assert!(sys.contains("without calling tools"), "{sys}");
+
+    let chat_run = crate::db::Run {
+        mode: "chat".into(),
+        project_path: "/tmp/example-project".into(),
+        ..Default::default()
+    };
+    let chat_sys = compact_system_prompt(&chat_run);
+    assert!(!chat_sys.contains("only call tools"), "{chat_sys}");
+}
+
+#[test]
+fn truncate_for_compact_context_is_utf8_safe_and_preserves_short_text() {
+    use super::drive::truncate_for_compact_context;
+
+    assert_eq!(truncate_for_compact_context("short", 2_000), "short");
+
+    // Place multi-byte UTF-8 chars across the cut boundary so naive byte
+    // slicing would panic.
+    let prefix = "a".repeat(1_961);
+    let text = format!("{prefix}ğüşİ→{}", "x".repeat(100));
+    let truncated = truncate_for_compact_context(&text, 2_000);
+    assert!(truncated.len() <= 2_000, "len={}", truncated.len());
+    assert!(truncated.ends_with("\n... [truncated to fit context window]"));
+    assert_eq!(truncated, format!("{prefix}\n... [truncated to fit context window]"));
+}
+
+#[test]
+fn compact_outgoing_history_rescues_oversized_tool_output_and_keeps_groups_paired() {
+    use super::compact::{
+        estimate_compact_request_tokens, prepare_compact_outgoing_history,
+        COMPACT_RESPONSE_HEADROOM_TOKENS,
+    };
+    use super::prompts::compact_system_prompt;
+    use super::tools::compact_tool_defs;
+
+    let run = crate::db::Run {
+        mode: "accept_edits".into(),
+        project_path: "/tmp/example-project".into(),
+        ..Default::default()
+    };
+    let system = compact_system_prompt(&run);
+    let tools = compact_tool_defs("accept_edits");
+
+    // 1. Reproduce the real rollout failure: a 23,700-char tool result +
+    //    follow-up "hi" message on a 4,096-token model.
+    let huge_tool = "match: line\n".repeat(1_975); // 23,700 chars
+    assert_eq!(huge_tool.len(), 23_700);
+    let history = vec![
+        llm::LlmMessage { role: "user".into(), content: "selam".into(), ..Default::default() },
+        llm::LlmMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![json!({
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "search_files", "arguments": "{\"query\":\"selam\"}" }
+            })]),
+            ..Default::default()
+        },
+        llm::LlmMessage {
+            role: "tool".into(),
+            content: huge_tool.clone(),
+            tool_call_id: Some("call_1".into()),
+            ..Default::default()
+        },
+        llm::LlmMessage { role: "assistant".into(), content: "Found matches.".into(), ..Default::default() },
+        llm::LlmMessage { role: "user".into(), content: "hi".into(), ..Default::default() },
+    ];
+
+    let budgeted = prepare_compact_outgoing_history(&system, &tools, &history, Some(4096));
+    let est = estimate_compact_request_tokens(&system, &budgeted, &tools);
+    assert!(
+        est <= 4096 - COMPACT_RESPONSE_HEADROOM_TOKENS,
+        "estimated tokens {est} exceeded 4096 headroom"
+    );
+    let tool_msg = budgeted.iter().find(|m| m.role == "tool").expect("tool message kept");
+    assert!(tool_msg.content.len() <= 2_000, "tool len={}", tool_msg.content.len());
+    assert!(tool_msg.content.ends_with("\n... [truncated to fit context window]"));
+    assert_eq!(budgeted.last().map(|m| m.content.as_str()), Some("hi"));
+
+    // 2. Overflowing across multiple turns drops oldest atomic groups without
+    //    ever leaving an orphan `tool` message at index 0.
+    let mut multi_turn = vec![
+        llm::LlmMessage { role: "user".into(), content: "old question".into(), ..Default::default() },
+        llm::LlmMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![json!({"id": "c1"}), json!({"id": "c2"})]),
+            ..Default::default()
+        },
+        llm::LlmMessage { role: "tool".into(), content: "x".repeat(2_000), tool_call_id: Some("c1".into()), ..Default::default() },
+        llm::LlmMessage { role: "tool".into(), content: "y".repeat(2_000), tool_call_id: Some("c2".into()), ..Default::default() },
+        llm::LlmMessage {
+            role: "assistant".into(),
+            tool_calls: Some(vec![json!({"id": "c3"})]),
+            ..Default::default()
+        },
+        llm::LlmMessage { role: "tool".into(), content: "z".repeat(2_000), tool_call_id: Some("c3".into()), ..Default::default() },
+        llm::LlmMessage { role: "assistant".into(), content: "mid answer".into(), ..Default::default() },
+        llm::LlmMessage { role: "user".into(), content: "hi again".into(), ..Default::default() },
+    ];
+    let trimmed = prepare_compact_outgoing_history(&system, &tools, &multi_turn, Some(4096));
+    let trimmed_est = estimate_compact_request_tokens(&system, &trimmed, &tools);
+    assert!(trimmed_est <= 4096 - COMPACT_RESPONSE_HEADROOM_TOKENS, "trimmed_est={trimmed_est}");
+    assert_ne!(trimmed.first().map(|m| m.role.as_str()), Some("tool"), "orphan tool at start: {trimmed:?}");
+    assert_eq!(trimmed.last().map(|m| (m.role.as_str(), m.content.as_str())), Some(("user", "hi again")));
+
+    // Check pairing invariant: any `tool` message must be preceded by its
+    // `assistant` (or another `tool` in the same group).
+    for (idx, msg) in trimmed.iter().enumerate() {
+        if msg.role == "tool" {
+            assert!(idx > 0, "tool at index 0");
+            assert!(
+                matches!(trimmed[idx - 1].role.as_str(), "assistant" | "tool"),
+                "unpaired tool at {idx}"
+            );
+        }
+    }
+
+    // 3. Models with context_window > 8192 or None are completely unaffected.
+    multi_turn[2].content = huge_tool;
+    let untouched_large = prepare_compact_outgoing_history(&system, &tools, &multi_turn, Some(32_768));
+    assert_eq!(untouched_large.len(), multi_turn.len());
+    assert_eq!(untouched_large[2].content.len(), 23_700);
+
+    let untouched_none = prepare_compact_outgoing_history(&system, &tools, &multi_turn, None);
+    assert_eq!(untouched_none.len(), multi_turn.len());
+    assert_eq!(untouched_none[2].content.len(), 23_700);
 }

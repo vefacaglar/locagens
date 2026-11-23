@@ -57,8 +57,13 @@ pub(super) fn compact_system_prompt(run: &crate::db::Run) -> String {
         "auto" => "Mode: full access. Work autonomously while avoiding destructive actions.",
         _ => "Mode: build. Inspect relevant files before editing.",
     };
+    let tool_restraint = if run.mode == "chat" {
+        ""
+    } else {
+        "\nFor greetings, casual chat, or general questions, answer directly in plain text without calling tools; only call tools when the user asks about files, code, or commands."
+    };
     let mut prompt = format!(
-        "You are the Locagens coding assistant.\n{workspace}\n{mode_line}\nKeep answers concise and accurate."
+        "You are the Locagens coding assistant.\n{workspace}\n{mode_line}{tool_restraint}\nKeep answers concise and accurate."
     );
     if let Some(append) = run.append_system_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str("\n\n");
