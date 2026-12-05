@@ -1878,3 +1878,34 @@ async fn apple_fm_discovers_health_and_falls_back_to_openai_models() {
     let _ = std::fs::remove_dir_all(agent);
     let _ = std::fs::remove_dir_all(support);
 }
+
+/// Removing a key that only lives in a fallback (`~/.pi`, OpenCode) hides it
+/// with a primary marker and leaves the other tools' files untouched.
+#[tokio::test]
+async fn deleting_a_fallback_credential_hides_it_without_editing_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (agent, support, pi_dir, opencode) =
+        (tmp.path().join("agent"), tmp.path().join("support"), tmp.path().join("pi"), tmp.path().join("opencode"));
+    write_auth(&pi_dir, json!({ "anthropic": { "type": "api_key", "key": "pi-expired-key" } }));
+    write_auth(&opencode, json!({ "anthropic": { "type": "api", "key": "oc-expired-key" } }));
+    let manager = PiProviderManager::with_chain(agent.clone(), support, vec![pi_dir.clone()]).with_opencode_dir(opencode.clone());
+    let (pi_before, oc_before) =
+        (std::fs::read_to_string(pi_dir.join("auth.json")).unwrap(), std::fs::read_to_string(opencode.join("auth.json")).unwrap());
+    let delete = |id: &str| manager.set_pi_auth(&SetPiAuthInput { provider_id: id.into(), action: "delete".into(), api_key: None });
+
+    assert!(manager.has_api_key("anthropic"));
+    delete("anthropic").unwrap();
+    assert!(!manager.has_api_key("anthropic"));
+    assert!(manager.pi_auth_status().iter().all(|s| s["providerId"] != "anthropic"));
+    assert_eq!(std::fs::read_to_string(pi_dir.join("auth.json")).unwrap(), pi_before);
+    assert_eq!(std::fs::read_to_string(opencode.join("auth.json")).unwrap(), oc_before);
+    // Deleting again is harmless; a provider never configured still errors.
+    delete("anthropic").unwrap();
+    assert!(delete("nobody").is_err());
+
+    // Saving a new key replaces the marker.
+    manager
+        .set_pi_auth(&SetPiAuthInput { provider_id: "anthropic".into(), action: "set".into(), api_key: Some("fresh-key".into()) })
+        .unwrap();
+    assert_eq!(manager.resolve_api_key("anthropic", None).await.as_deref(), Some("fresh-key"));
+}

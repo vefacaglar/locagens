@@ -40,6 +40,14 @@ fn opencode_credential(value: &Value) -> Option<Value> {
     Some(json!({ "type": "api_key", "key": key }))
 }
 
+/// `type` of a primary `auth.json` entry that hides a fallback credential
+/// the user removed in Locagens.
+const REMOVED_TYPE: &str = "removed";
+
+fn is_removed_marker(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some(REMOVED_TYPE)
+}
+
 /// Drops the loopback receiver of a login when its wait ends (success,
 /// failure or cancellation), unless a newer login replaced it already.
 struct PendingLoginGuard<'a> {
@@ -151,6 +159,21 @@ impl PiProviderManager {
     }
 
     pub(super) fn read_auth_map(&self) -> Map<String, Value> {
+        let mut merged = self.fallback_auth_map();
+        if let Value::Object(map) = Self::read_json(&self.auth_path()) {
+            for (key, value) in map {
+                if is_removed_marker(&value) {
+                    merged.remove(&key);
+                } else {
+                    merged.insert(key, value);
+                }
+            }
+        }
+        merged
+    }
+
+    /// Credentials of the fallback chain (codex, pi, OpenCode) only.
+    fn fallback_auth_map(&self) -> Map<String, Value> {
         // Fallback chain first (codex + pi), primary last so it wins.
         // Among the fallbacks the first listed directory wins a conflict.
         let mut merged = Map::new();
@@ -173,11 +196,6 @@ impl PiProviderManager {
                 if let Some(credential) = opencode_credential(&entry) {
                     merged.entry(provider_id).or_insert(credential);
                 }
-            }
-        }
-        if let Value::Object(map) = Self::read_json(&self.auth_path()) {
-            for (key, value) in map {
-                merged.insert(key, value);
             }
         }
         merged
@@ -614,12 +632,20 @@ impl PiProviderManager {
         }
         let provider_id = input.provider_id.trim();
         match input.action.as_str() {
-            "delete" | "remove" => self.update_primary_auth(|auth| {
-                if auth.remove(provider_id).is_none() {
-                    anyhow::bail!("No credential for provider \"{}\"", input.provider_id);
-                }
-                Ok(())
-            }),
+            "delete" | "remove" => {
+                // A fallback credential (`~/.pi`, `~/.codex`, OpenCode) belongs
+                // to another tool: hide it with a marker instead of editing it.
+                let in_fallback = self.fallback_auth_map().contains_key(provider_id);
+                self.update_primary_auth(|auth| {
+                    let removed = auth.remove(provider_id).is_some_and(|entry| !is_removed_marker(&entry));
+                    if in_fallback {
+                        auth.insert(provider_id.to_string(), json!({ "type": REMOVED_TYPE }));
+                    } else if !removed {
+                        anyhow::bail!("No credential for provider \"{}\"", input.provider_id);
+                    }
+                    Ok(())
+                })
+            }
             "set" | "save" => {
                 let key = input
                     .api_key
